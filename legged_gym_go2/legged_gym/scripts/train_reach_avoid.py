@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
 import os
+import sys
+
+# 按脚本自身位置推导仓库根目录，保证在任意工作目录下都能 import legged_gym / rsl_rl
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
+for _pkg_dir in (os.path.join(_REPO_ROOT, "legged_gym_go2"), os.path.join(_REPO_ROOT, "rsl_rl")):
+    if _pkg_dir not in sys.path:
+        sys.path.insert(0, _pkg_dir)
+
 import time
 from datetime import datetime
 from typing import Tuple
@@ -118,6 +126,12 @@ def train_reach_avoid(args) -> None:
             opt_state = checkpoint.get("optimizer")
             if opt_state is not None:
                 alg.optimizer.load_state_dict(opt_state)
+                # optimizer state_dict 会把旧的 lr（如 1e-3）一起恢复，强制用当前 cfg 的学习率，
+                # 否则调低学习率续训防坍缩不会生效
+                new_lr = float(getattr(train_cfg.algorithm, "learning_rate", alg.learning_rate))
+                for param_group in alg.optimizer.param_groups:
+                    param_group["lr"] = new_lr
+                print(f"  learning rate forced to {new_lr:g} after optimizer state restore")
             start_iteration = checkpoint.get("iteration", 0)
             prev_log_dir = os.path.dirname(resume_path)
             print(f"  continuing from iteration {start_iteration}")
@@ -263,10 +277,10 @@ def train_reach_avoid(args) -> None:
 if __name__ == "__main__":
     args = get_args()
     args.headless = True
-    args.compute_device_id = 1
-    args.sim_device_id = 1
-    args.rl_device = "cuda:1"
-    args.sim_device = "cuda:1"
+    args.compute_device_id = 0
+    args.sim_device_id = 0
+    args.rl_device = "cuda:0"
+    args.sim_device = "cuda:0"
     train_reach_avoid(args)
 
 

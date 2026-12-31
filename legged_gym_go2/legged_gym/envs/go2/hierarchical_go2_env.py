@@ -30,6 +30,7 @@ class HierarchicalGO2Env:
 
         # Create the underlying GO2 environment
         self.base_env = self._create_base_env()
+        self._sync_layout_config()
 
         # Load the low-level locomotion policy
         self.low_level_policy = self._load_low_level_policy()
@@ -93,6 +94,34 @@ class HierarchicalGO2Env:
 
         return ppo_runner.get_inference_policy(device=self.device)
 
+    def _sync_layout_config(self):
+        """把高层的障碍布局随机化配置同步给底层环境。
+
+        底层环境由 registry 按 GO2RoughCfg 创建，默认关闭随机化；这里跟随高层配置。
+        """
+        src = getattr(self.cfg, "rewards_ext", None)
+        dst = self.base_env.cfg.rewards_ext
+        for name in (
+            "randomize_obstacles",
+            "obstacle_grid_spacing",
+            "obstacle_jitter",
+            "obstacle_min_origin_dist",
+            "mixed_layout_ratio",
+            "mixed_layout_jitter",
+        ):
+            if src is not None and hasattr(src, name):
+                setattr(dst, name, getattr(src, name))
+        # 障碍/目标位置也必须同步，否则评测做布局变换时底层仍用原始地图
+        if src is not None:
+            for name in ("unsafe_spheres_pos", "target_sphere_pos"):
+                if hasattr(src, name):
+                    setattr(dst, name, getattr(src, name))
+        if src is not None:
+            # 每个 episode 重新采样一次布局
+            self.base_env._sample_obstacle_layout(
+                torch.arange(self.base_env.num_envs, device=self.base_env.device, dtype=torch.long)
+            )
+
     def _get_low_level_train_cfg(self):
         """Retrieve the configuration used to train the low-level policy."""
         _, train_cfg = task_registry.get_cfgs(name="go2")
@@ -110,12 +139,44 @@ class HierarchicalGO2Env:
             self.high_level_config.unsafe_sphere_radius = self.cfg.rewards_ext.unsafe_sphere_radius
             self.high_level_config.target_radius = self.cfg.rewards_ext.target_sphere_radius
             self.high_level_config.target_sphere_pos = self.cfg.rewards_ext.target_sphere_pos
+            self.high_level_config.unsafe_radius_h_eval_scale = getattr(
+                self.cfg.rewards_ext, "unsafe_radius_h_eval_scale", 1.0
+            )
+            self.high_level_config.margin_band = getattr(self.cfg.rewards_ext, "margin_band", 0.0)
+            self.high_level_config.margin_penalty = getattr(self.cfg.rewards_ext, "margin_penalty", 0.0)
+            self.high_level_config.margin_buffer = getattr(self.cfg.rewards_ext, "margin_buffer", 0.0)
+            self.high_level_config.time_cost = getattr(self.cfg.rewards_ext, "time_cost", 0.0)
+            for _style_attr in (
+                "style_center_weight", "style_center_flank_radius",
+                "style_heading_weight", "style_vy_weight",
+                "style_action_rate_weight",
+            ):
+                setattr(self.high_level_config, _style_attr,
+                        getattr(self.cfg.rewards_ext, _style_attr, 0.0))
+        if hasattr(self.cfg, "env") and hasattr(self.cfg.env, "high_level_action_repeat"):
+            self.high_level_config.high_level_action_repeat = self.cfg.env.high_level_action_repeat
         if hasattr(self.cfg, "enable_manual_lidar"):
             self.high_level_config.enable_manual_lidar = self.cfg.enable_manual_lidar
         if hasattr(self.cfg, "lidar_max_range"):
             self.high_level_config.lidar_max_range = self.cfg.lidar_max_range
         if hasattr(self.cfg, "lidar_num_bins"):
             self.high_level_config.lidar_num_bins = self.cfg.lidar_num_bins
+        if hasattr(self.cfg, "target_lidar_num_bins"):
+            self.high_level_config.target_lidar_num_bins = self.cfg.target_lidar_num_bins
+        if hasattr(self.cfg, "extra_obstacle_features"):
+            self.high_level_config.extra_obstacle_features = self.cfg.extra_obstacle_features
+        if hasattr(self.cfg, "displacement_feature"):
+            self.high_level_config.displacement_feature = self.cfg.displacement_feature
+        if hasattr(self.cfg, "displacement_scale"):
+            self.high_level_config.displacement_scale = self.cfg.displacement_scale
+        for _dr_attr in (
+            "displacement_dr", "displacement_dr_scale_min",
+            "displacement_dr_scale_max", "displacement_dr_noise_std",
+            "forward_only",
+            "yaw_dr", "yaw_dr_scale_min", "yaw_dr_scale_max", "yaw_dr_noise_std",
+        ):
+            if hasattr(self.cfg, _dr_attr):
+                setattr(self.high_level_config, _dr_attr, getattr(self.cfg, _dr_attr))
 
     def reset(self):
         """Reset the environment and return high-level observations and metrics."""

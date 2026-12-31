@@ -1,4 +1,12 @@
+import os
+
+from legged_gym import LEGGED_GYM_ROOT_DIR
 from legged_gym.envs.base.legged_robot_config import LeggedRobotCfg, LeggedRobotCfgPPO
+
+# 权重路径按包位置解析，换机器/换目录都不用改代码
+_LOGS_DIR = os.path.join(LEGGED_GYM_ROOT_DIR, 'legged_gym', 'logs')
+# train_reach_avoid.py 把 run 输出写在项目根的 logs/ 下，与上面的预训练权重目录不同
+_TRAIN_LOGS_DIR = os.path.join(LEGGED_GYM_ROOT_DIR, 'logs')
 
 class GO2RoughCfg( LeggedRobotCfg ):
     class env:
@@ -74,6 +82,25 @@ class GO2RoughCfg( LeggedRobotCfg ):
         # # 兼容性: 保留单个障碍物配置 (使用第一个障碍物)
         # unsafe_sphere_pos = [-2.66, -3.66, 0.4]
         unsafe_radius_h_eval_scale = 2.0  # 扩大判定半径来计算安全指标h(x)
+
+        # 安全边际惩罚：距惩罚边界（h(x) 边界 + margin_buffer）不足 margin_band 时按平方递增加代价，
+        # 贴到惩罚边界处约等于 margin_penalty，越界后继续增长（与 g 同量纲，g 约为 100/米）
+        margin_band = 1.2
+        margin_penalty = 300.0
+        margin_buffer = 0.5  # forward-only 版 MuJoCo 在 (5,-5) 急弯切弯，min 掉到 0.357；0.35→0.5 把惩罚起点外推到 1.0 m
+        # 时间成本：每个高层步（0.1 s）在【圈外】g 上累加的代价，逼策略不要靠低速绕远磨到目标。
+        # 只加在圈外（圈内 g 恒为 -300，保证 g<0 到达判定不被破坏）；与 100/m 的距离代价同量纲，
+        # c=2 时多磨蹭 100 步 ≈ +200（等价 2 m 距离），足以压过保守绕远的收益。
+        time_cost = 2.0
+
+        # 障碍布局随机化：每个 env 每个 episode 重采样障碍位置（抖动网格，保证通道可通行）
+        randomize_obstacles = False
+        obstacle_grid_spacing = 2.4   # 4x4 网格间距 [m]
+        obstacle_jitter = 0.5         # 每个格子内的位置抖动幅度 [m]
+        obstacle_min_origin_dist = 1.3  # 障碍与目标（原点）的最小距离 [m]
+        # 混合布局：按比例保留“配置给定布局 + 小幅抖动”的样本，兼顾网格随机化与原始地图
+        mixed_layout_ratio = 0.0
+        mixed_layout_jitter = 0.25  # 原始布局的位置抖动幅度 [m]
 
     class terrain(LeggedRobotCfg.terrain ):
         #使用平地而非三维地形
@@ -176,7 +203,7 @@ class GO2RoughCfgPPO( LeggedRobotCfgPPO ):
         experiment_name = 'rough_go2'
         save_interval = 500 # check for potential saves every this many iterations
         resume = True
-        resume_path = "/home/wutr/IsaacGym/legged_gym_go2/logs/rough_go2/Sep08_11-57-26_/model_18500.pt" # updated from load_run and chkpt
+        resume_path = os.path.join(_LOGS_DIR, "rough_go2", "Sep08_11-57-26_", "model_18500.pt") # updated from load_run and chkpt
 
 
 class GO2HighLevelCfg(GO2RoughCfg):
@@ -185,37 +212,77 @@ class GO2HighLevelCfg(GO2RoughCfg):
     seed = 1  # keep interfaces stable by using a fixed seed
     enable_manual_lidar = True
     lidar_max_range = 8.0
-    lidar_num_bins = 16
+    lidar_num_bins = 36          # 障碍激光角分辨率 10°，用于分辨窄通道
     target_lidar_num_bins = 16
     target_lidar_max_range = 8.0
+    extra_obstacle_features = True  # 最近障碍距离/方位 + 机头净空（4 维）
+    displacement_feature = True     # 上一段位移（机体系 2 维），用于感知卡死
+    displacement_scale = 0.1        # 位移归一化尺度 [m]：0.1 m/步 对应满量程（即 1 m/s）
+    # 位移观测域随机化（仅训练）：模拟 MuJoCo 底层跟踪欠实现（实测跟踪比 0.55~0.80）
+    # 与步态波动，缩小 Isaac→MuJoCo 位移特征的分布差；部署侧用真实位移，不做随机化
+    displacement_dr = True
+    displacement_dr_scale_min = 0.5   # 每个 episode 每 env 采样一个固定衰减系数
+    displacement_dr_scale_max = 1.0
+    displacement_dr_noise_std = 0.02  # 归一化观测单位的逐帧高斯噪声（≈2 mm/0.1s）
+    # 禁止倒车：dispdr 系列策略钻了"全程满 vx=-1 倒车绕行"的空子，MuJoCo 后退跟踪差导致慢
+    forward_only = True
+    # vyaw 指令域随机化（仅训练）：MuJoCo 转向速率欠实现约 30~50%，急弯切弯的根因
+    yaw_dr = True
+    # mapmix 实验保持 m700 训练时的温和 yaw DR 不变（强 DR 已被 yawdr2 证伪：
+    # 0.4/0.06 续训全线退化、终模 MuJoCo 66.7%）
+    yaw_dr_scale_min = 0.6      # 逐 episode 固定衰减系数下界
+    yaw_dr_scale_max = 1.0
+    yaw_dr_noise_std = 0.03    # 逐高层步加性噪声（rad/s 指令单位，vyaw 满量程 0.8）
 
     class env(GO2RoughCfg.env):
         num_observations = 7  # placeholder; overwritten below
         num_actions = 3       # [vx, vy, vyaw]
         high_level_action_repeat = 5  # number of low-level steps per high-level action
 
+    class rewards_ext(GO2RoughCfg.rewards_ext):
+        # 高层训练时对每个 env 随机化障碍布局，逼迫策略真正使用激光观测而不是记住地图
+        randomize_obstacles = True
+        # mapmix(0.7) 已被证伪（6 个 ckpt 全劣于 m700），还原 m700 谱系口径 0.3
+        mixed_layout_ratio = 0.3
+        mixed_layout_jitter = 0.25
+
+        # ---- 轨迹风格塑形（center 实验；从 m700 短续 50 轮探针，可整组归零关闭）----
+        # 目标（用户图示红线）：间隙中两侧等距、机体直指目标、少横移、动作平滑。
+        # 权重取保守值，量级参照 time_cost=2/步；每 10 轮 checkpoint 用 MuJoCo
+        # 风格指标（body/vel 朝向误差、vy 比、贴边窗口）+ 安全套件早停。
+        style_center_weight = 80.0       # (d2-d1)^2；0.5m 不平衡约 20/步
+        style_center_flank_radius = 2.0  # 次近障碍 <2m 才视为通道并计居中罚
+        style_heading_weight = 30.0      # 1-cos(机头,目标方位)；30° 约 4/步
+        style_vy_weight = 10.0          # vy 动作平方罚，抑制螃蟹走
+        style_action_rate_weight = 10.0  # 动作逐拍变化率，抑制蛇形抖动
+
 class GO2HighLevelCfgPPO(LeggedRobotCfgPPO):
     """高层导航策略PPO配置"""
 
     class algorithm(LeggedRobotCfgPPO.algorithm):
         entropy_coef = 0.01
-        learning_rate = 1e-3
+        learning_rate = 3e-4  # model_330 续训：1e-3 在 331 轮引发坍缩，降到 1/3 稳定细调
         num_learning_epochs = 10
         num_mini_batches = 8
         num_steps_per_env = 200 # increase horizon to give more time to reach the goal
 
     class runner(LeggedRobotCfgPPO.runner):
         run_name = ''
-        experiment_name = 'high_level_go2'
-        max_iterations = 1500
+        experiment_name = 'high_level_go2_center'
+        # center：新增轨迹风格塑形（居中/朝向/横移/平滑），布局与 yaw DR 全部保持 m700 口径。
+        # 从 m700（iter 700）只短续 50 轮到 750，每 10 轮 checkpoint，
+        # 用 MuJoCo 风格指标+安全套件早停；无效/退化即放弃，yaml 仍指 m700。
+        max_iterations = 750
         save_interval = 10
         # gh_dump_interval = 50  # iteration interval for dumping g/h tensors
-        resume = True
-        resume_path = "/home/wutr/IsaacGym/logs/high_level_go2/20251125-141002/model_1300.pt"  # 你的checkpoint路径
+        resume = True  # 观测/动作维度不变（66 维、forward_only），从 yawdr 最佳点 m700 续训
+        resume_path = os.path.join(_TRAIN_LOGS_DIR, "high_level_go2_yawdr", "20261229-103714", "model_700.pt")
         # 底层策略模型路径
-        low_level_model_path = "/home/wutr/IsaacGym/legged_gym_go2/logs/rough_go2/Sep08_11-57-26_/model_18500.pt"
+        low_level_model_path = os.path.join(_LOGS_DIR, "rough_go2", "Sep08_11-57-26_", "model_18500.pt")
 
 _base_high_level_obs = 8
 _target_dim = GO2HighLevelCfg.target_lidar_num_bins
 _lidar_dim = GO2HighLevelCfg.lidar_num_bins if GO2HighLevelCfg.enable_manual_lidar else 0
-GO2HighLevelCfg.env.num_observations = _base_high_level_obs + _target_dim + _lidar_dim
+_extra_dim = 4 if getattr(GO2HighLevelCfg, "extra_obstacle_features", False) else 0
+_disp_dim = 2 if getattr(GO2HighLevelCfg, "displacement_feature", False) else 0
+GO2HighLevelCfg.env.num_observations = _base_high_level_obs + _target_dim + _lidar_dim + _extra_dim + _disp_dim

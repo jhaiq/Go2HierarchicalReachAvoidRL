@@ -49,14 +49,80 @@ class GO2Robot(LeggedRobot):
         # Initialize buffers for our custom safety metrics
         self.avoid_metric = torch.zeros(self.num_envs, device=self.device, dtype=torch.float)
         self.reach_metric = torch.zeros(self.num_envs, device=self.device, dtype=torch.float)
+        # 每个 env 自己的障碍布局（相对环境原点），训练时可逐 episode 重采样
+        default_layout = self._default_obstacle_layout()
+        self.obstacle_pos_buf = torch.zeros(
+            self.num_envs, default_layout.shape[0], 3, device=self.device, dtype=torch.float
+        )
+        self._sample_obstacle_layout(torch.arange(self.num_envs, device=self.device, dtype=torch.long))
         # get rigid body states
         rigid_body_state_tensor = self.gym.acquire_rigid_body_state_tensor(self.sim)
         self.rigid_body_states = gymtorch.wrap_tensor(rigid_body_state_tensor).view(self.num_envs, -1, 13)
+
+    def _default_obstacle_layout(self):
+        """配置里给定的固定障碍布局 [num_obstacles, 3]。"""
+        positions = getattr(self.cfg.rewards_ext, "unsafe_spheres_pos", None)
+        if positions is not None and len(positions) > 0:
+            return torch.tensor(positions, device=self.device, dtype=torch.float)
+        return torch.tensor(
+            self.cfg.rewards_ext.unsafe_sphere_pos, device=self.device, dtype=torch.float
+        ).unsqueeze(0)
+
+    def _sample_obstacle_layout(self, env_ids):
+        """按 env 重采样障碍布局；未开启随机化时统一使用固定布局。
+
+        采样用 4x4 抖动网格中随机取 num_obstacles 个格子，保证障碍间最小间距
+        不小于 grid_spacing - 2*jitter，避免出现实际不可通行的死路。
+        """
+        if len(env_ids) == 0:
+            return
+        ext = self.cfg.rewards_ext
+        default_layout = self._default_obstacle_layout()
+        if not getattr(ext, "randomize_obstacles", False):
+            self.obstacle_pos_buf[env_ids] = default_layout.unsqueeze(0)
+            return
+
+        num_envs = len(env_ids)
+        num_obstacles = default_layout.shape[0]
+        spacing = float(getattr(ext, "obstacle_grid_spacing", 2.4))
+        jitter = float(getattr(ext, "obstacle_jitter", 0.5))
+        min_origin_dist = float(getattr(ext, "obstacle_min_origin_dist", 1.3))
+
+        axis = (torch.arange(4, device=self.device, dtype=torch.float) - 1.5) * spacing
+        grid_x, grid_y = torch.meshgrid(axis, axis, indexing="ij")
+        cells = torch.stack((grid_x.reshape(-1), grid_y.reshape(-1)), dim=1)  # [16, 2]
+
+        order = torch.argsort(torch.rand(num_envs, cells.shape[0], device=self.device), dim=1)
+        chosen = cells[order[:, :num_obstacles]]  # [num_envs, num_obstacles, 2]
+        offset = (torch.rand(num_envs, num_obstacles, 2, device=self.device) - 0.5) * (2.0 * jitter)
+        layout_xy = chosen + offset
+
+        # 障碍不得压住目标区
+        dist_origin = torch.norm(layout_xy, dim=2, keepdim=True).clamp_min(1e-3)
+        layout_xy = layout_xy * torch.clamp(min_origin_dist / dist_origin, min=1.0)
+
+        layout = torch.zeros(num_envs, num_obstacles, 3, device=self.device, dtype=torch.float)
+        layout[:, :, :2] = layout_xy
+        layout[:, :, 2] = default_layout[:, 2].unsqueeze(0)
+
+        # 混合布局：一部分 env 使用“配置给定布局 + 小幅抖动”，避免丢失原地图能力
+        mixed_ratio = float(getattr(ext, "mixed_layout_ratio", 0.0))
+        if mixed_ratio > 0.0:
+            mixed_jitter = float(getattr(ext, "mixed_layout_jitter", 0.25))
+            use_default = torch.rand(num_envs, device=self.device) < mixed_ratio
+            default_offset = (torch.rand(num_envs, num_obstacles, 2, device=self.device) - 0.5) * (2.0 * mixed_jitter)
+            default_xy = default_layout[:, :2].unsqueeze(0) + default_offset
+            layout[:, :, :2] = torch.where(use_default.view(-1, 1, 1), default_xy, layout[:, :, :2])
+
+        self.obstacle_pos_buf[env_ids] = layout
 
     def _reset_root_states(self, env_ids):
         """Overrides base reset to sample initial xy within the full 6x6 arena."""
         if len(env_ids) == 0:
             return
+
+        # 每个 episode 换一套障碍布局
+        self._sample_obstacle_layout(env_ids)
 
         super()._reset_root_states(env_ids)
 
@@ -64,9 +130,29 @@ class GO2Robot(LeggedRobot):
         terrain_width = getattr(self.cfg.terrain, "terrain_width", 6.0)
         spawn_range_x = max(terrain_length * 0.5, 0.0)
         spawn_range_y = max(terrain_width * 0.5, 0.0)
+        # 留出边界安全裕度，避免一出生就落在 boundary_margin 判定圈里
+        boundary_margin = float(getattr(self.cfg.rewards_ext, "boundary_margin", 0.25))
+        spawn_range_x = max(spawn_range_x - boundary_margin - 0.2, 0.0)
+        spawn_range_y = max(spawn_range_y - boundary_margin - 0.2, 0.0)
 
         random_x = torch_rand_float(-spawn_range_x, spawn_range_x, (len(env_ids), 1), device=self.device)
         random_y = torch_rand_float(-spawn_range_y, spawn_range_y, (len(env_ids), 1), device=self.device)
+
+        # 出生点避开障碍 h 圈与目标圈，否则回合一开始就是"已违规"或"已到达"
+        ext = self.cfg.rewards_ext
+        h_radius = float(ext.unsafe_sphere_radius) * float(getattr(ext, "unsafe_radius_h_eval_scale", 1.0))
+        target_radius = float(ext.target_sphere_radius)
+        obstacle_xy = self.obstacle_pos_buf[env_ids, :, :2]
+        for _ in range(20):
+            pos_xy = torch.cat((random_x, random_y), dim=-1)  # [n, 2]
+            dist_obstacle = torch.norm(pos_xy.unsqueeze(1) - obstacle_xy, dim=2).min(dim=1)[0]
+            dist_target = torch.norm(pos_xy, dim=1)
+            invalid = (dist_obstacle < h_radius + 0.2) | (dist_target < target_radius + 0.3)
+            if not invalid.any():
+                break
+            count = int(invalid.sum())
+            random_x[invalid] = torch_rand_float(-spawn_range_x, spawn_range_x, (count, 1), device=self.device)
+            random_y[invalid] = torch_rand_float(-spawn_range_y, spawn_range_y, (count, 1), device=self.device)
 
         self.root_states[env_ids, 0] = random_x.squeeze(-1) + self.env_origins[env_ids, 0]
         self.root_states[env_ids, 1] = random_y.squeeze(-1) + self.env_origins[env_ids, 1]
@@ -233,20 +319,12 @@ class GO2Robot(LeggedRobot):
         effective_radius = self.cfg.rewards_ext.unsafe_sphere_radius * radius_scale
 
         if hasattr(self.cfg.rewards_ext, 'unsafe_spheres_pos') and len(self.cfg.rewards_ext.unsafe_spheres_pos) > 0:
-            # Multiple obstacles mode
-            unsafe_spheres_pos_base = torch.tensor(
-                self.cfg.rewards_ext.unsafe_spheres_pos,
-                device=self.device,
-                dtype=torch.float
-            )  # [num_obstacles, 3]
-            num_obstacles = unsafe_spheres_pos_base.shape[0]
+            # 使用每个 env 自己的障碍布局（未开启随机化时等价于配置里的固定布局）
+            unsafe_spheres_pos = self.env_origins.unsqueeze(1) + self.obstacle_pos_buf
 
-            # Add environment origins: [num_envs, 1, 3] + [1, num_obstacles, 3] -> [num_envs, num_obstacles, 3]
-            unsafe_spheres_pos = self.env_origins.unsqueeze(1) + unsafe_spheres_pos_base.unsqueeze(0)
-
-            # Compute distance from agent to each obstacle: [num_envs, num_obstacles]
+            # Compute distance from agent to each obstacle in the XY plane: [num_envs, num_obstacles]
             dist_to_unsafe_all = torch.norm(
-                self.base_pos.unsqueeze(1) - unsafe_spheres_pos,
+                (self.base_pos.unsqueeze(1) - unsafe_spheres_pos)[:, :, :2],
                 dim=2
             )
 
