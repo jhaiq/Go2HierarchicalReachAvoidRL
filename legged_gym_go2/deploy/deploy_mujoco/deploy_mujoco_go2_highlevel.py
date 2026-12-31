@@ -1183,6 +1183,9 @@ def main() -> None:
     parser.add_argument("--layout", type=str, default="original",
                         choices=["original", "mirror_x", "mirror_y", "rotate90"],
                         help="场地布局整体变换（复验泛化用）")
+    parser.add_argument("--layout-file", type=str, default=None,
+                        help="外部布局 JSON 注入障碍坐标（多布局泛化验证）；"
+                             "格式 {'obstacles':[[x,y],...], 'obstacle_radius'?:r}，给定后覆盖 --layout")
     parser.add_argument("--output", type=str, default=None, help="轨迹与指标 JSON 输出路径")
     parser.add_argument("--video", type=str, default=None, help="mp4 视频输出路径（逐条录制全部轨迹）")
     parser.add_argument("--video-stride", type=int, default=1, help="每隔多少个高层步抓一帧")
@@ -1234,6 +1237,8 @@ def main() -> None:
 
     geom = load_geometry(cfg["env_cfg_path"])
     apply_layout(geom, args.layout)
+    if args.layout_file:
+        apply_layout_file(geom, args.layout_file)
 
     planner = None
     pursuit_params = None
@@ -1371,6 +1376,7 @@ def main() -> None:
             "geometry": {k: (v if not isinstance(v, np.ndarray) else v.tolist())
                          for k, v in geom.items()},
             "layout": args.layout,
+            "layout_file": args.layout_file,
             "seed": args.seed,
             "random_spawn": bool(args.random_spawn),
             "summary": {
@@ -1418,6 +1424,27 @@ def apply_layout(geom: Dict[str, object], layout: str) -> None:
     tx, ty = transform(geom["target_pos"][0], geom["target_pos"][1])
     geom["target_pos"] = [tx, ty, geom["target_pos"][2]]
     print(f"[INFO] 布局变换: {layout}")
+
+
+def apply_layout_file(geom: Dict[str, object], path: str) -> None:
+    """从外部 JSON 注入随机障碍布局（多布局泛化验证，opt-in）。
+
+    JSON: {"obstacles": [[x,y], ...], "obstacle_radius"?: float}。
+    只覆盖 x/y（z 沿用原配置），可选覆盖半径并重算 h_radius；目标点不动。
+    geom 同时用于 MuJoCo XML 与规划器，因此两者天然一致。
+    """
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    new_xy = data["obstacles"]
+    z0 = float(geom["obstacles"][0][2]) if geom.get("obstacles") else 0.0
+    geom["obstacles"] = [
+        [float(p[0]), float(p[1]), float(p[2]) if len(p) > 2 else z0] for p in new_xy
+    ]
+    if "obstacle_radius" in data:
+        geom["obstacle_radius"] = float(data["obstacle_radius"])
+        geom["h_radius"] = geom["obstacle_radius"] * float(geom.get("h_radius_scale", 1.0))
+    print(f"[INFO] 注入外部布局: {path}（障碍 {len(geom['obstacles'])} 个，"
+          f"半径 {geom['obstacle_radius']:.2f}）")
 
 
 if __name__ == "__main__":
