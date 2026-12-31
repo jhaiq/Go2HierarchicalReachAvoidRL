@@ -80,15 +80,6 @@ class PlannerParams:
     jog_ht_min_ratio: float = 0.95
     # 是否使用 1.2/1.3rad 的大转角补点（jog7）；False 时严格退回 jog3 旧候选表（评测 A/B 用）
     jog_extended_candidates: bool = True
-    # 口袋逃逸第二趟（实验性，默认关）：标准 jog 失败后对 80~135° 大转角出生错配
-    # 再搜索。实测能改善 5 个长 pivot 薄点，但会打坏稳定哨兵，故 opt-in。
-    jog_pocket: bool = False
-    jog_pocket_trigger: float = 0.90  # 出生点中心余量小于此才尝试（覆盖 .82-.90）
-    jog_pocket_turn: float = 2.35     # 最大转角 [rad]≈135°
-    jog_pocket_end_clear: float = 0.90
-    jog_pocket_max_ratio: float = 1.30
-    jog_pocket_ft_deg: float = 140.0  # 拼接起步最大转角放宽（但仍显式封顶）
-    jog_pocket_ref_clear: float = 0.70  # 完整拼接参考路径的全局硬余量下限
     jog_hook_maxturn_deg: float = 130.0  # 起步 2.2m 内最大相邻段转角阈值 [deg]
     # 参考路径去微结/高频 S 弯后处理（只在检测到数值伪影时触发，余量守卫拒绝则原样）
     de_knot: bool = True
@@ -493,9 +484,6 @@ class CenteredPathPlanner:
         k = int(np.argmin(d))
         c0 = float(d[k])
         if c0 >= p.jog_trigger_clear:
-            # 标准 jog 不触发；仍可由 pocket 第二趟覆盖 .82~.90 的出生点错配
-            if p.jog_pocket:
-                return self._choose_jog_pocket(start, yaw, c0)
             return None
         away = math.atan2(-dvec[k, 1], -dvec[k, 0])
         # 候选：当前朝向优先（转 0），再小偏转角，最后远离障碍方向及其偏转
@@ -559,79 +547,6 @@ class CenteredPathPlanner:
                                             turn=turn, ratio=ratio_q,
                                             first_turn_deg=ft, rev0=rev0,
                                             baseline_hook=baseline_hook))
-        if best is None:
-            if p.jog_pocket:
-                return self._choose_jog_pocket(start, yaw, c0)
-            return None
-        _, E, phi, info = best
-        return E, phi, info
-
-    def _choose_jog_pocket(self, start: np.ndarray, yaw: float,
-                           c0: float):
-        """第二趟"口袋逃逸"：第一趟严格 jog 失败后的大转角窄门搜索。
-
-        针对出生朝向与安全离开方向严重错配（需 80~135°）、原地长 pivot 漂移把
-        中心推向障碍的薄点。放宽转角/必要性/拓扑上限，但叠加更严的安全条件：
-        直行段不更近、终点余量、完整拼接参考路径全局余量≥hard 下限、保留大转角
-        抄近路 ratio 守卫（防 11#96 类回归）。按最小转角排序。无合适候选返回 None。
-        """
-        p = self.p
-        if len(self.obs) == 0 or c0 >= p.jog_pocket_trigger:
-            return None
-        start = np.asarray(start, dtype=np.float64)
-        b = p.half_extent - p.boundary_margin
-        p0 = self._plan_raw(start)
-        len0 = float(np.linalg.norm(np.diff(p0, axis=0), axis=1).sum())
-        # 候选：当前朝向 + 细 offsets（含大转角）+ 远离障碍方向族
-        cand = [yaw]
-        for a in (0.25, 0.5, 0.8, 1.1, 1.3, 1.5, 1.8, 2.1):
-            cand += [yaw + a, yaw - a]
-        dvec = self.obs - start[None, :]
-        k = int(np.argmin(np.linalg.norm(dvec, axis=1)))
-        away = math.atan2(-dvec[k, 1], -dvec[k, 0])
-        cand += [away]
-        for a in (0.3, 0.6):
-            cand += [away + a, away - a]
-        best = None
-        for phi in cand:
-            ux, uy = math.cos(phi), math.sin(phi)
-            E = start + p.jog_length * np.array([ux, uy])
-            if abs(E[0]) > b or abs(E[1]) > b:
-                continue
-            ts = np.linspace(0.0, 1.0, 7)
-            seg = start[None, :] + ts[:, None] * (E - start)[None, :]
-            seg_min = float(np.linalg.norm(self.obs[:, None, :] - seg[None, :, :],
-                                           axis=2).min())
-            end_cl = float(np.linalg.norm(self.obs - E[None, :], axis=1).min())
-            turn = abs(_wrap_pi(phi - yaw))
-            if turn > p.jog_pocket_turn or turn <= p.jog_straight_turn:
-                # 本趟只处理"大转角错配"；小转角第一趟已覆盖
-                continue
-            if seg_min < c0 - 0.03 or end_cl < p.jog_pocket_end_clear:
-                continue
-            tail = self._plan_raw(E)
-            q = self._resample(np.vstack([start[None, :], E[None, :], tail[1:]]),
-                               p.band_spacing)
-            ratio_q = float(np.linalg.norm(np.diff(q, axis=0), axis=1).sum()
-                            / max(len0, 1e-6))
-            if ratio_q > p.jog_pocket_max_ratio:
-                continue
-            # 大转角激进抄近路守卫（与 jog7 同一教训）
-            if ratio_q < p.jog_ht_min_ratio:
-                continue
-            ft = self._first_turn_max(q, look=1.3)
-            if ft > p.jog_pocket_ft_deg:
-                continue
-            # 完整拼接参考路径的全局硬余量（pocket 专属额外安全网）
-            if len(self.obs):
-                ref_cl = float(_seg_clearance(q, self.obs).min())
-                if ref_cl < p.jog_pocket_ref_clear:
-                    continue
-            score = (round(turn, 6), -round(end_cl, 6))
-            if best is None or score < best[0]:
-                best = (score, E, phi, dict(c0=c0, end_cl=end_cl, seg_min=seg_min,
-                                            turn=turn, ratio=ratio_q,
-                                            first_turn_deg=ft, pocket=True))
         if best is None:
             return None
         _, E, phi, info = best
