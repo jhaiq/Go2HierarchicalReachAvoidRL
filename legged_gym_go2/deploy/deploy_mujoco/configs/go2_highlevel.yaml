@@ -1,0 +1,88 @@
+# 分层策略 MuJoCo sim2sim 配置
+# 高层 reach-avoid（64 维观测 / 3 维速度指令，10 Hz）+ 底层 locomotion（45 维观测 / 12 维关节目标，50 Hz）
+# 几何参数（障碍位置/半径、激光分辨率、场地尺寸）不在这里配置，由脚本直接从
+# legged_gym/envs/go2/go2_config.py 用 ast 读取，避免与训练配置漂移
+
+low_policy_path: "{LEGGED_GYM_ROOT_DIR}/legged_gym/logs/rough_go2/Sep08_11-57-26_/model_18500.pt"
+high_policy_path: "{LEGGED_GYM_ROOT_DIR}/logs/high_level_go2_yawdr/20261229-103714/model_700.pt"
+
+# 机器人 MJCF（脚本会在此基础上拼接平地 + 障碍可视化几何）
+xml_path: "{LEGGED_GYM_ROOT_DIR}/resources/robots/go2/xml/go2.xml"
+env_cfg_path: "{LEGGED_GYM_ROOT_DIR}/legged_gym/envs/go2/go2_config.py"
+
+# 与 Isaac Gym 训练设置保持一致：sim dt 0.005 s x decimation 4 = 50 Hz 底层策略
+simulation_dt: 0.005
+control_decimation: 4
+# 底层步数 / 高层步 = 0.1 s（10 Hz）
+high_level_repeat: 5
+
+kps: [20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20]
+kds: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+# [FL_hip, FL_thigh, FL_calf, FR_hip, FR_thigh, FR_calf, RL_hip, RL_thigh, RL_calf, RR_hip, RR_thigh, RR_calf]
+default_angles: [0.1, 0.8, -1.5, -0.1, 0.8, -1.5, 0.1, 1.0, -1.5, -0.1, 1.0, -1.5]
+# URDF effort 上限（Isaac Gym 里 _compute_torques 会按此截断）
+torque_limits: [23.7, 23.7, 35.55, 23.7, 23.7, 35.55, 23.7, 23.7, 35.55, 23.7, 23.7, 35.55]
+
+# 底层观测缩放
+ang_vel_scale: 0.25
+dof_pos_scale: 1.0
+dof_vel_scale: 0.05
+action_scale: 0.25
+cmd_scale: [2.0, 2.0, 0.25]
+num_actions: 12
+num_obs: 45
+
+# 高层动作 [-1, 1] -> 底层速度指令的幅值上限（对应 update_velocity_commands）
+high_level_cmd_limits: [0.5, 0.2, 0.8]
+
+# 与训练侧 forward_only 对齐：部署时同样裁掉负 vx（倒车）。
+# 评测旧的倒车策略时用 --allow-reverse 临时关闭。
+high_level_forward_only: true
+
+# 死锁看门狗（部署层确定性兜底）：滑动窗口内位移与朝向变化都过小则强制前进脱困
+watchdog_enabled: true
+watchdog_window: 15        # 窗口长度（高层步，15 x 0.1 s = 1.5 s）
+watchdog_stuck_dist: 0.15 # 窗口内位移小于 0.15 m 视为卡住
+watchdog_stuck_yaw: 0.35  # 窗口内朝向变化小于 0.35 rad 才算死锁（排除原地转身）
+watchdog_escape_steps: 25 # 触发后接管的高层步数（2.5 s）
+
+# 确定性安全屏蔽（策略外兜底，默认开，--no-safety-shield 关）：
+# 无状态逐拍过滤——每个高层步用保守跟踪增益外推"策略指令"轨迹，若 horizon 内
+# 预测最小间距 < shield_pred_trigger，或当前间距 < shield_near_trigger，则枚举
+# 一组 (vx, vyaw) 候选并同样外推：有达标候选时选偏离策略最小的；当前间距
+# < shield_danger_dist 且无达标候选时纯选余量最大；其余尽力而为。
+# 下一拍策略预测恢复安全即归还（不长锁存）。屏蔽拍看门狗不触发，避免指令打架。
+# 注意 min_clearance 是到障碍中心的距离，安全判据阈值 h=0.5，物理实体半径 0.25。
+# 当前默认关闭：候选预测过滤在固定场景可修复已知切弯，但在随机出生/密集障碍
+# 出现过长接管与更差余量（rand24 实测 min 0.283/0.198），未达交付可靠性；
+# 代码保留，可用 CLI --safety-shield 或改这里开启做实验。
+safety_shield_enabled: false
+shield_horizon_steps: 20    # 外推 20 x 0.1 s = 2.0 s
+shield_pred_trigger: 0.62  # 预测最小间距触发/选优目标线（高于 h=0.5，留余量）
+shield_near_trigger: 0.70  # 当前间距近距触发线
+shield_danger_dist: 0.55   # 进入该距离后选候选纯按安全余量优先
+shield_slow_vx: 0.25       # 减速候选的 vx m/s（另有 0.12 / 0 候选）
+shield_yaw_max: 0.8        # 候选 vyaw 上限 rad/s（与训练指令域一致）
+shield_vx_gain: 0.80       # 预测用 vx 跟踪增益（MuJoCo 实测 ~0.8，保守）
+shield_yaw_gain: 0.55      # 预测用 vyaw 跟踪增益（实测 ~0.5，保守）
+
+# 朝向辅助（heading assist）：开阔安全段用目标方位 P 控制与策略 vyaw 混合，
+# 补偿 MuJoCo 转向欠跟踪并抑制 vy 螃蟹走；默认关，仅实验时用 --heading-assist 开。
+heading_assist_enabled: false
+heading_assist_gate_clearance: 0.85  # 当前最近障碍间距低于此值当前间距权重为 0
+heading_assist_gate_full: 1.2        # 当前间距高于此值当前间距权重为 1
+heading_assist_ray_trigger: 0.85     # 障碍中心到"位置→目标"线段距离低于此值射线权重为 0
+heading_assist_ray_full: 1.2         # 高于此值射线权重为 1
+heading_assist_kp: 1.2               # 方位误差 -> 期望角速度 (rad/s per rad)
+heading_assist_yaw_track_gain: 0.64  # MuJoCo 实测 vyaw 指令跟踪比，反解指令用
+heading_assist_max_wz: 0.5           # 期望角速度饱和 rad/s
+heading_assist_vy_scale: 0.3        # 全权重时策略 vy 指令保留比例
+
+# 出生后先给零指令站稳的时间 [s]，用于对齐 Isaac Gym 直接从 0.42 m 落下的初始瞬态
+settle_time: 0.3
+
+# 脚掌切向摩擦系数：训练时 domain_rand.randomize_friction 把机器人几何摩擦随机到 [0.5, 1.25]
+# （PhysX 与地面 1.0 取均值 ≈ 0.75~1.1），而 Unitree MJCF 自带 0.4；
+# 0.4 会让底层步态严重打滑（实测 4 s 只前进 0.007 m），因此这里对齐训练分布。
+# 设为 null 则保留 MJCF 原值。
+foot_friction: 1.0
