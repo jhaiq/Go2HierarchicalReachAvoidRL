@@ -49,6 +49,10 @@ class PlannerParams:
     half_extent: float = 6.0          # 场地半宽 [m]
     boundary_margin: float = 0.35     # 相对场地边界的内缩 [m]
     inflate: float = 0.72             # A* 障碍膨胀半径（中心距离 [m]）
+    # 严格膨胀下 A* 连通失败（如起点被相邻障碍重叠的膨胀圈封成孤岛）时的逐级
+    # 放宽档。仅在严格档抛错的异常分支触发；最终路径仍走视线简化/弹性带/硬余量
+    # 校验，故正常可规划路径与 inflate=.72 的结果逐例一致。
+    astar_relax_inflates: Tuple[float, ...] = (0.68, 0.62, 0.56)
     clear_cost_w: float = 3.0         # 间隙软代价权重（鼓励走开阔/中线侧）
     clear_sigma: float = 0.55         # 间隙软代价衰减尺度 [m]
     # 弹性带（L-BFGS-B）
@@ -143,10 +147,12 @@ class CenteredPathPlanner:
         return d.reshape(self.n, self.n)
 
     def _build_blocked(self) -> np.ndarray:
-        p = self.p
-        blocked = self._cell_clear < p.inflate
+        return self._blocked_with_inflate(self.p.inflate)
+
+    def _blocked_with_inflate(self, inflate: float) -> np.ndarray:
+        blocked = self._cell_clear < inflate
         # 场地边界内缩
-        m = max(int(round(p.boundary_margin / p.resolution)), 1)
+        m = max(int(round(self.p.boundary_margin / self.p.resolution)), 1)
         blocked[:m, :] = True
         blocked[-m:, :] = True
         blocked[:, :m] = True
@@ -154,9 +160,12 @@ class CenteredPathPlanner:
         return blocked
 
     # -- A* -----------------------------------------------------------------
-    def _nearest_free_cell(self, xy: np.ndarray) -> Tuple[int, int]:
+    def _nearest_free_cell(self, xy: np.ndarray,
+                           blocked: Optional[np.ndarray] = None) -> Tuple[int, int]:
+        if blocked is None:
+            blocked = self._blocked
         r, c = self._to_cell(xy)
-        if 0 <= r < self.n and 0 <= c < self.n and not self._blocked[r, c]:
+        if 0 <= r < self.n and 0 <= c < self.n and not blocked[r, c]:
             return r, c
         # 小范围螺旋找最近自由格
         for rad in range(1, 20):
@@ -165,14 +174,17 @@ class CenteredPathPlanner:
                     if max(abs(dr), abs(dc)) != rad:
                         continue
                     rr, cc = r + dr, c + dc
-                    if 0 <= rr < self.n and 0 <= cc < self.n and not self._blocked[rr, cc]:
+                    if 0 <= rr < self.n and 0 <= cc < self.n and not blocked[rr, cc]:
                         return rr, cc
         raise RuntimeError(f"规划器在 {xy} 附近找不到自由栅格")
 
-    def _astar(self, start_xy: np.ndarray, goal_xy: np.ndarray) -> List[Tuple[int, int]]:
+    def _astar(self, start_xy: np.ndarray, goal_xy: np.ndarray,
+               blocked: Optional[np.ndarray] = None) -> List[Tuple[int, int]]:
         p = self.p
-        sr, sc = self._nearest_free_cell(start_xy)
-        gr, gc = self._nearest_free_cell(goal_xy)
+        if blocked is None:
+            blocked = self._blocked
+        sr, sc = self._nearest_free_cell(start_xy, blocked)
+        gr, gc = self._nearest_free_cell(goal_xy, blocked)
         start, goal = (sr, sc), (gr, gc)
         # 软间隙代价：越靠近障碍代价越高，鼓励走通道开阔侧（为中线塑形打底）
         soft = p.clear_cost_w * np.exp(
@@ -201,11 +213,11 @@ class CenteredPathPlanner:
                 nr, nc = r + dr, c + dc
                 if not (0 <= nr < self.n and 0 <= nc < self.n):
                     continue
-                if self._blocked[nr, nc]:
+                if blocked[nr, nc]:
                     continue
                 # 禁止贴障对角穿缝（两侧都堵时）
                 if dr != 0 and dc != 0:
-                    if self._blocked[r + dr, c] or self._blocked[r, c + dc]:
+                    if blocked[r + dr, c] or blocked[r, c + dc]:
                         continue
                 # 对角移动按实际欧氏步长 × (1+软代价)
                 move_cost = step * p.resolution * (1.0 + soft[nr, nc])
@@ -218,6 +230,28 @@ class CenteredPathPlanner:
                     h = math.hypot(nr - gr, nc - gc) * p.resolution
                     heapq.heappush(openheap, (ng + h, ng, nxt))
         raise RuntimeError("A* 未找到可行路径")
+
+    def _astar_with_relax(self, start_xy: np.ndarray,
+                          goal_xy: np.ndarray) -> List[Tuple[int, int]]:
+        """先用标称 inflate；连通失败时按 astar_relax_inflates 逐级放宽栅格。
+
+        仅在标称 A* 抛错后触发，故所有正常工况的输出与旧逻辑完全一致。放宽只
+        影响"哪些栅格可走"的连通性搜索，返回路径仍由后续视线简化/弹性带与
+        hard_min_clear 校验约束（实测典型孤岛在放宽 0.04m 后即连通，最终路径
+        余量仍恢复到 ~0.72m）。
+        """
+        try:
+            return self._astar(start_xy, goal_xy)
+        except RuntimeError:
+            last_exc: Optional[Exception] = None
+            for infl in self.p.astar_relax_inflates:
+                try:
+                    blocked = self._blocked_with_inflate(float(infl))
+                    return self._astar(start_xy, goal_xy, blocked=blocked)
+                except RuntimeError as exc:
+                    last_exc = exc
+                    continue
+            raise last_exc if last_exc is not None else RuntimeError("A* 无可用膨胀档")
 
     # -- 路径简化与重采样 -----------------------------------------------------
     @staticmethod
@@ -343,8 +377,8 @@ class CenteredPathPlanner:
 
     def _plan_raw(self, start_xy: Sequence[float]) -> np.ndarray:
         start = np.asarray(start_xy, dtype=np.float64)
-        # 1) 栅格 A*
-        cells = self._astar(start, self.target)
+        # 1) 栅格 A*（标称膨胀失败时内部逐级放宽，救回被膨胀圈封死的起点）
+        cells = self._astar_with_relax(start, self.target)
         raw = np.asarray([self._to_xy(r, c) for r, c in cells])
         raw[0] = start
         raw[-1] = self.target
@@ -499,11 +533,19 @@ class CenteredPathPlanner:
             cand += [away + a, away - a]
         b = p.half_extent - p.boundary_margin
         # v3 原路径长度作为绕远基准；并度量其起步是否自带 U 形折返坏钩
-        p0 = self._plan_raw(start)
-        len0 = float(np.linalg.norm(np.diff(p0, axis=0), axis=1).sum())
-        maxt0, rev0 = self._startup_reversal(p0)
-        baseline_hook = (rev0 >= p.jog_hook_rev_deg
-                        or maxt0 >= p.jog_hook_maxturn_deg)
+        try:
+            p0 = self._plan_raw(start)
+            len0 = float(np.linalg.norm(np.diff(p0, axis=0), axis=1).sum())
+            maxt0, rev0 = self._startup_reversal(p0)
+            baseline_hook = (rev0 >= p.jog_hook_rev_deg
+                            or maxt0 >= p.jog_hook_maxturn_deg)
+        except Exception:
+            # 连放宽档都无法连通（真正封死）：不阻断候选搜索，只令绕远/坏钩
+            # 门控退化为不约束；每个候选的 tail 规划仍会单独验真。
+            p0 = None
+            len0 = float("inf")
+            maxt0 = rev0 = 0.0
+            baseline_hook = False
         best = None
         for phi in cand:
             ux, uy = math.cos(phi), math.sin(phi)
@@ -525,17 +567,23 @@ class CenteredPathPlanner:
                 continue
             # 拓扑校验：拼接"直行脱离 + 从 E 重规划"后，不得引入明显绕远或起步
             # 近 180° 折返（实测坏案例正是局部直行安全、全局却成 U 钩导致切弯碰撞）
-            tail = self._plan_raw(E)
+            try:
+                tail = self._plan_raw(E)
+            except Exception:
+                # E 点本身仍不可达：该候选无效，换下一个脱离航向
+                continue
             q = self._resample(np.vstack([start[None, :], E[None, :], tail[1:]]),
                                p.band_spacing)
             len_q = float(np.linalg.norm(np.diff(q, axis=0), axis=1).sum())
-            ratio_q = len_q / max(len0, 1e-6)
+            has_base = np.isfinite(len0)
+            ratio_q = len_q / len0 if has_base else 0.0
             ft = self._first_turn_max(q, look=1.3)
-            if ratio_q > p.jog_max_ratio:
+            if has_base and ratio_q > p.jog_max_ratio:
                 continue
             # 大转角补点（1.2/1.3rad，超出 jog3 已验证的 1.1rad 包络）：拒绝过度抄近路
-            # 的拼接——实测其跟踪滞后会把余量吃掉（11#96 .713→.623）。
-            if (p.jog_extended_candidates and turn > p.jog_ht_turn
+            # 的拼接——实测其跟踪滞后会把余量吃掉（11#96 .713→.623）。无基准路径可
+            # 做绕远比较的极端封死情形不启用该守卫（此时任何能连通的候选都优于直接失败）。
+            if (has_base and p.jog_extended_candidates and turn > p.jog_ht_turn
                     and ratio_q < p.jog_ht_min_ratio):
                 continue
             if ft > p.jog_first_turn_deg:
