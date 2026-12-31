@@ -752,10 +752,30 @@ def run_episode(
     reference_path = None
     follower = None
     if use_planner and path_planner is not None:
-        if getattr(path_planner.p, "start_escape", False):
-            reference_path = path_planner.plan_with_start_escape(pos0[:2], yaw0_actual)
-        else:
-            reference_path = path_planner.plan(pos0[:2])
+        try:
+            if getattr(path_planner.p, "start_escape", False):
+                reference_path = path_planner.plan_with_start_escape(pos0[:2], yaw0_actual)
+            else:
+                reference_path = path_planner.plan(pos0[:2])
+        except Exception as exc:  # 规划不可行（如 A* 无路径）：记为单条失败，不拖垮整批
+            c0 = float(np.linalg.norm(obs_xy - pos0[:2], axis=1).min()) if len(obs_xy) else float("inf")
+            err_result = {
+                "spawn": [float(spawn_xy[0]), float(spawn_xy[1])],
+                "init_yaw": float(yaw),
+                "reached": False, "reached_step": None, "success": False, "fell": False,
+                "min_clearance": c0,
+                "final_dist": float(np.linalg.norm(np.asarray(runner.geom["target_pos"])[:2] - pos0[:2])),
+                "physical_collision": bool(c0 < obstacle_radius),
+                "watchdog_events": 0, "watchdog_steps": 0,
+                "shield_events": 0, "shield_steps": 0,
+                "heading_assist_events": 0, "heading_assist_steps": 0,
+                "controller": "planner", "reference_path": None,
+                "style": {}, "path": [], "plan_error": f"{type(exc).__name__}: {exc}",
+            }
+            if verbose:
+                print(f"[FAIL] spawn=({spawn_xy[0]:+.1f},{spawn_xy[1]:+.1f}) yaw={yaw:+.2f} "
+                      f"规划失败: {err_result['plan_error']}（起始中心余量 {c0:.3f}）")
+            return err_result
         follower = PurePursuitController(reference_path, params=pursuit_params)
     if video_writer is not None and hasattr(video_writer, "set_reference"):
         video_writer.set_reference(reference_path)
@@ -1186,6 +1206,11 @@ def main() -> None:
     parser.add_argument("--layout-file", type=str, default=None,
                         help="外部布局 JSON 注入障碍坐标（多布局泛化验证）；"
                              "格式 {'obstacles':[[x,y],...], 'obstacle_radius'?:r}，给定后覆盖 --layout")
+    parser.add_argument("--obs-noise-sigma", type=float, default=0.0,
+                        help="仅给规划器的障碍坐标加高斯噪声标准差(m)，模拟感知/地图误差；"
+                             "MuJoCo 物理实体与安全余量仍用真值。0=关闭。固定噪声图（每进程一次抽样）")
+    parser.add_argument("--obs-noise-seed", type=int, default=0,
+                        help="障碍观测噪声随机种子（不同种子=不同误差实现）")
     parser.add_argument("--output", type=str, default=None, help="轨迹与指标 JSON 输出路径")
     parser.add_argument("--video", type=str, default=None, help="mp4 视频输出路径（逐条录制全部轨迹）")
     parser.add_argument("--video-stride", type=int, default=1, help="每隔多少个高层步抓一帧")
@@ -1242,6 +1267,16 @@ def main() -> None:
 
     planner = None
     pursuit_params = None
+    # P4 感知/地图误差：仅污染规划器所见障碍，物理与安全度量继续用 geom 真值。
+    true_obs_xy = np.asarray(geom["obstacles"], dtype=np.float64)[:, :2]
+    perceived_obs_xy = true_obs_xy
+    if args.obs_noise_sigma and args.obs_noise_sigma > 0.0:
+        noise_rng = np.random.default_rng(args.obs_noise_seed)
+        perceived_obs_xy = true_obs_xy + noise_rng.normal(
+            0.0, float(args.obs_noise_sigma), size=true_obs_xy.shape)
+        print(f"[INFO] 规划器障碍观测加噪 sigma={args.obs_noise_sigma:.3f}m "
+              f"seed={args.obs_noise_seed}（物理/度量仍为真值，最大中心偏移 "
+              f"{np.linalg.norm(perceived_obs_xy - true_obs_xy, axis=1).max():.3f}m）")
     if args.planner:
         # yaml 中 planner_<field> / pursuit_<field> 键可覆盖默认参数（只覆盖显式给出的）
         p_defaults = PlannerParams()
@@ -1251,7 +1286,7 @@ def main() -> None:
         pp_kw = {k: cfg[f"pursuit_{k}"] for k in pp_defaults.__dataclass_fields__
                  if f"pursuit_{k}" in cfg}
         planner = CenteredPathPlanner(
-            np.asarray(geom["obstacles"])[:, :2],
+            perceived_obs_xy,
             np.asarray(geom["target_pos"])[:2],
             PlannerParams(**p_kw) if p_kw else p_defaults,
         )
@@ -1377,6 +1412,9 @@ def main() -> None:
                          for k, v in geom.items()},
             "layout": args.layout,
             "layout_file": args.layout_file,
+            "obs_noise_sigma": float(args.obs_noise_sigma),
+            "obs_noise_seed": int(args.obs_noise_seed),
+            "perceived_obstacles": [[float(x), float(y)] for x, y in perceived_obs_xy],
             "seed": args.seed,
             "random_spawn": bool(args.random_spawn),
             "summary": {
